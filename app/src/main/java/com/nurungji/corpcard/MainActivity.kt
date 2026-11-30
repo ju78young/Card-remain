@@ -6,6 +6,9 @@ import android.content.Context
 import android.content.Intent
 import android.graphics.Color
 import android.os.Bundle
+import android.util.Log
+import android.webkit.ConsoleMessage
+import android.webkit.WebChromeClient
 import android.webkit.WebResourceRequest
 import android.webkit.WebSettings
 import android.webkit.WebView
@@ -28,7 +31,13 @@ class MainActivity : Activity() {
 
         webView = findViewById(R.id.webView)
         setupWebView()
-        webView.addJavascriptInterface(CardBridge(this), "CardBridge")
+        // 다리는 반드시 loadUrl 전에 넣는다. 웹 화면은 이 객체의 메서드를
+        // `CardBridge.이름(...)` 형태(수신자를 다리 자신으로)로만 부를 수 있다.
+        try {
+            webView.addJavascriptInterface(CardBridge(this), "CardBridge")
+        } catch (t: Throwable) {
+            Log.e(TAG, "CardBridge 등록 실패 — 웹은 기기 저장 모드로 동작합니다", t)
+        }
         webView.loadUrl("file:///android_asset/www/index.html")
 
         // 문자 앱에서 공유해 들어온 경우
@@ -89,6 +98,15 @@ class MainActivity : Activity() {
         s.useWideViewPort = true
         s.loadWithOverviewMode = false
 
+        // 웹 쪽 오류를 logcat 에 남겨 실기기 문제를 바로 볼 수 있게 한다
+        if (BuildConfig.DEBUG) WebView.setWebContentsDebuggingEnabled(true)
+        webView.webChromeClient = object : WebChromeClient() {
+            override fun onConsoleMessage(message: ConsoleMessage): Boolean {
+                Log.i(TAG, "[web] ${message.message()} (${message.sourceId()}:${message.lineNumber()})")
+                return true
+            }
+        }
+
         webView.setBackgroundColor(Color.parseColor("#F1F4F9"))
         webView.webViewClient = object : WebViewClient() {
             override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean {
@@ -102,6 +120,10 @@ class MainActivity : Activity() {
                 }
             }
         }
+    }
+
+    companion object {
+        private const val TAG = "CorpCard"
     }
 
     @Deprecated("Deprecated in Java")

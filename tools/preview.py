@@ -48,6 +48,9 @@ def audit(page):
             out.bottomBarCovers = (last.getBoundingClientRect().bottom + window.scrollY) - barTop;
           }
           out.remain = (document.querySelector('.remain-amount')||{}).textContent;
+          out.buttonClip = [...document.querySelectorAll('.bottom-bar .primary, .bottom-bar .secondary')]
+            .filter(el => el.scrollWidth > el.clientWidth + 1)
+            .map(el => (el.textContent||'').trim());
           return out;
         }"""
     )
@@ -97,10 +100,10 @@ def main():
                 page.screenshot(path=str(ROOT / f"preview_{name}.png"))
 
             bad = (result["overflowX"] != 0 or result["clipped"] or result["overlapped"]
-                   or (covered is not None and covered > 1) or errors)
+                   or result["buttonClip"] or (covered is not None and covered > 1) or errors)
             print(f"[{'FAIL' if bad else ' OK '}] {name}: 잔액={result['remain']} "
                   f"넘침={result['overflowX']} 잘림={result['clipped']} 겹침={result['overlapped']} "
-                  f"하단바가림={covered} 오류={errors}")
+                  f"하단바가림={covered} 버튼잘림={result['buttonClip']} 오류={errors}")
             failed = failed or bad
             page.close()
 
@@ -114,6 +117,11 @@ def main():
         page.click(".add-mini")
         page.wait_for_timeout(250)
         page.screenshot(path=str(ROOT / "preview_entry.png"))
+        page.close()
+        page, _ = open_state(browser, states["main"])
+        page.click("#openEntry")
+        page.wait_for_timeout(250)
+        page.screenshot(path=str(ROOT / "preview_manual.png"))
         page.close()
         browser.close()
 

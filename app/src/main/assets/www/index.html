@@ -22,11 +22,17 @@
 <main id="app" class="app"></main>
 
 <nav class="bottom-bar">
-  <button id="openSms" class="primary">
-    <span class="pb-ico">✉️</span>
-    <span>문자 붙여넣어 등록</span>
-  </button>
-  <p class="hint">문자 앱에서 <b>공유</b> → 법카잔여계산기 로도 바로 등록됩니다</p>
+  <div class="bottom-actions">
+    <button id="openSms" class="primary">
+      <span class="pb-ico">✉️</span>
+      <span>문자 붙여넣기</span>
+    </button>
+    <button id="openEntry" class="secondary">
+      <span class="pb-ico">✏️</span>
+      <span>직접 입력</span>
+    </button>
+  </div>
+  <p class="hint">문자 앱에서 <b>공유</b> → 바로 등록 · <b>직접 입력</b>은 날짜·사용처·금액으로 등록</p>
 </nav>
 
 <div id="sheetRoot"></div>

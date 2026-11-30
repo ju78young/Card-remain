@@ -253,6 +253,35 @@ class CardSmsParserTest {
     }
 
     @Test
+    fun `알림 머리말이 붙은 문자도 그대로 읽는다`() {
+        // 실기기에서 받은 문자 모양: 맨 앞에 '알림' 줄이 하나 더 붙어 있다
+        val sms = """알림
+            [Web발신]
+            MY COMPANY 1234 승인
+            홍*동님
+            11/30 08:32
+            20,000원 일시불
+            뚱이한우국밥"""
+
+        val r = parse(sms)
+        assertTrue(r.ok)
+        assertFalse(r.cancelled)
+        assertEquals(20_000, r.amount)
+        assertEquals(LocalDate.of(2026, 11, 30), r.date)
+        assertEquals("08:32", r.time)
+        assertEquals("뚱이한우국밥", r.place)
+        assertEquals("", r.warning)
+    }
+
+    @Test
+    fun `알림 줄이 금액이나 사용처로 새지 않는다`() {
+        val r = parse("알림\n11/30 08:32\n20,000원 일시불\n뚱이한우국밥")
+        assertEquals(20_000, r.amount)
+        assertEquals("뚱이한우국밥", r.place)
+        assertFalse(r.place.contains("알림"))
+    }
+
+    @Test
     fun `체크카드 승인도 사용처를 읽는다`() {
         val r = parse("홍*동님 11/30 08:32 20,000원 체크카드 승인 뚱이한우국밥")
         assertEquals(20_000, r.amount)

@@ -442,15 +442,22 @@ input { font-family: inherit; }
   z-index: 20;
 }
 
-.primary {
-  width: 100%;
+.bottom-actions {
+  display: flex;
+  gap: 9px;
+}
+
+.primary, .secondary {
+  flex: 1 1 0;
+  min-width: 0;
   height: 56px;
   border-radius: 16px;
   background: linear-gradient(135deg, #2F7BFF, var(--blue));
   color: #fff;
-  font-size: 19px;
+  font-size: 17.5px;
   font-weight: 800;
   letter-spacing: -.4px;
+  white-space: nowrap;
   display: flex;
   align-items: center;
   justify-content: center;
@@ -458,8 +465,28 @@ input { font-family: inherit; }
   box-shadow: 0 6px 18px rgba(21, 86, 196, .32);
 }
 
-.primary:active { transform: translateY(1px); }
+.secondary {
+  flex: 0 0 38%;
+  background: #fff;
+  color: #14336B;
+  border: 1.5px solid #CBD8EC;
+  box-shadow: 0 4px 12px rgba(21, 86, 196, .12);
+}
+
+.primary:active, .secondary:active { transform: translateY(1px); }
 .pb-ico { font-size: 18px; }
+
+.mode-note {
+  margin: 8px 2px 0;
+  padding: 9px 12px;
+  border-radius: 12px;
+  background: #FFF6E5;
+  border: 1px solid #F5D9A6;
+  color: #8A5A08;
+  font-size: 12.5px;
+  font-weight: 700;
+  line-height: 1.4;
+}
 
 .hint {
   margin: 7px 0 0;

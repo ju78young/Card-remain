@@ -1,5 +1,9 @@
 /* 법카잔여계산기 — 화면 그리기와 버튼 처리.
-   계산·저장은 안드로이드(Kotlin)가 하고, 이 파일은 받은 JSON 을 그리기만 한다. */
+   계산·저장은 안드로이드(Kotlin)가 하고, 이 파일은 받은 JSON 을 그리기만 한다.
+
+   다만 안드로이드 다리가 없거나 호출이 실패해도 화면이 '불러오는 중…' 에 멈추지 않도록
+   같은 일을 하는 JS 저장소(Local)와 JS 문자 파서를 함께 둔다.
+   다리가 정상이면 Kotlin 쪽을, 아니면 Local 을 쓴다(Local 은 기기 브라우저 저장소에 기록). */
 (function () {
   'use strict';
 
@@ -9,19 +13,90 @@
   var state = null;
   var toastTimer = null;
 
+  // 'bridge' = 안드로이드(Kotlin) 다리, 'local' = 이 파일 안의 저장소
+  var MODE = 'unknown';
+  var bridgeError = '';
+
+  // ------------------------------------------------------------ 날짜 도우미
+
+  var WEEKDAYS = ['월', '화', '수', '목', '금', '토', '일'];
+
+  function pad2(n) { return (n < 10 ? '0' : '') + n; }
+
+  function isoOf(d) { return d.getFullYear() + '-' + pad2(d.getMonth() + 1) + '-' + pad2(d.getDate()); }
+
+  function parseIso(s) {
+    var p = String(s || '').split('-');
+    if (p.length !== 3) return null;
+    var y = Number(p[0]), m = Number(p[1]), d = Number(p[2]);
+    if (!y || !m || !d) return null;
+    var date = new Date(y, m - 1, d);
+    if (date.getFullYear() !== y || date.getMonth() !== m - 1 || date.getDate() !== d) return null;
+    return date;
+  }
+
+  function mondayOf(d) {
+    var x = new Date(d.getFullYear(), d.getMonth(), d.getDate());
+    x.setDate(x.getDate() - ((x.getDay() + 6) % 7));
+    return x;
+  }
+
+  function addDays(d, n) { return new Date(d.getFullYear(), d.getMonth(), d.getDate() + n); }
+
+  function weekdayKo(d) { return WEEKDAYS[(d.getDay() + 6) % 7]; }
+
+  function mmddOf(d) { return (d.getMonth() + 1) + '/' + d.getDate(); }
+
+  function todayDate() {
+    var n = new Date();
+    return new Date(n.getFullYear(), n.getMonth(), n.getDate());
+  }
+
   // ------------------------------------------------------------ 다리
 
-  function call(name, args) {
-    try {
-      if (window.CardBridge && typeof window.CardBridge[name] === 'function') {
-        var raw = window.CardBridge[name].apply(null, args || []);
-        return raw ? JSON.parse(raw) : null;
-      }
-      if (window.PreviewBridge) return window.PreviewBridge.call(name, args || []);
-    } catch (e) {
-      console.error('bridge ' + name, e);
+  /**
+   * 안드로이드 WebView 의 자바 다리(addJavascriptInterface)는 메서드의 수신자(this)가
+   * 주입된 객체 그 자신일 때만 실행된다. 수신자를 떼어 apply(null, ...) 처럼 부르면
+   * Chromium 이 "Java bridge method can't be invoked on a non-injected object" 를 던진다.
+   * 그래서 반드시 다리 자신을 수신자로 넘긴다.
+   */
+  function callBridge(name, args) {
+    var bridge = window.CardBridge;
+    if (bridge && typeof bridge[name] === 'function') {
+      var raw = bridge[name].apply(bridge, args || []);
+      return raw ? JSON.parse(raw) : null;
+    }
+    if (window.PreviewBridge && typeof window.PreviewBridge.call === 'function') {
+      return window.PreviewBridge.call(name, args || []);
     }
     return null;
+  }
+
+  function call(name, args) {
+    if (MODE === 'local') return localCall(name, args);
+    if (MODE === 'preview') {
+      // 미리보기(상태를 직접 넣은 화면)에서는 다리가 없으므로 JS 저장소로 처리한다
+      try {
+        var preview = callBridge(name, args);
+        if (preview) return preview;
+      } catch (e) { /* 미리보기에는 다리가 없다 */ }
+      return localCall(name, args);
+    }
+    try {
+      var result = callBridge(name, args);
+      if (result) { MODE = 'bridge'; return result; }
+    } catch (e) {
+      bridgeError = String((e && e.message) || e);
+      console.error('bridge ' + name + ' 실패', e);
+      // 이미 다리로 동작 중이면 이 호출만 실패로 알리고(빈 저장소로 갈아타 데이터를 감추지 않는다)
+      if (MODE === 'bridge') return null;
+      MODE = 'local';
+      return localCall(name, args);
+    }
+    if (MODE === 'bridge') return null;
+    // 다리 객체가 아예 없다 → 기기 저장 모드
+    MODE = 'local';
+    return localCall(name, args);
   }
 
   function applyState(next) {
@@ -29,6 +104,613 @@
     state = next;
     render();
   }
+
+  // ------------------------------------------------------------ JS 저장소(폴백)
+  // Kotlin 의 BudgetBook/StateJson/CardSmsParser 와 같은 결과를 내는 축소판.
+  // 다리가 죽어도 앱을 쓸 수 있게 하고, 다리가 살아나면 쓰이지 않는다.
+
+  var Local = (function () {
+    var KEY = 'corpcard.local.v1';
+    var DEFAULT_BUDGET = 120000;
+    var db = null;
+
+    function blank() { return { defaultBudget: DEFAULT_BUDGET, selected: null, weeks: {} }; }
+
+    function load() {
+      if (db) return db;
+      db = blank();
+      try {
+        var raw = window.localStorage ? window.localStorage.getItem(KEY) : null;
+        if (raw) {
+          var saved = JSON.parse(raw);
+          if (saved && typeof saved === 'object') {
+            var budget = Number(saved.defaultBudget);
+            if (budget > 0) db.defaultBudget = budget;
+            if (saved.selected) db.selected = saved.selected;
+            if (saved.weeks && typeof saved.weeks === 'object') db.weeks = saved.weeks;
+          }
+        }
+      } catch (e) {
+        console.warn('브라우저 저장소를 쓸 수 없어 메모리에만 기록합니다', e);
+      }
+      if (!db.selected) db.selected = isoOf(mondayOf(todayDate()));
+      return db;
+    }
+
+    function save() {
+      try {
+        if (window.localStorage) window.localStorage.setItem(KEY, JSON.stringify(db));
+      } catch (e) { /* 메모리에만 남긴다 */ }
+    }
+
+    function weekKeyOf(date) { return isoOf(mondayOf(date)); }
+
+    function weekOrCreate(key) {
+      var w = db.weeks[key];
+      if (!w || typeof w !== 'object') {
+        w = { budget: db.defaultBudget, entries: [] };
+        db.weeks[key] = w;
+      }
+      if (!w.entries) w.entries = [];
+      if (typeof w.budget !== 'number') w.budget = db.defaultBudget;
+      return w;
+    }
+
+    function weekOrNull(key) {
+      var w = db.weeks[key];
+      return w && typeof w === 'object' ? w : null;
+    }
+
+    function newId() {
+      return Math.random().toString(16).slice(2, 10) + Math.random().toString(16).slice(2, 6);
+    }
+
+    function addEntryRaw(date, place, amount, time) {
+      var w = weekOrCreate(weekKeyOf(date));
+      var entry = {
+        id: newId(),
+        date: isoOf(date),
+        place: String(place || '').trim(),
+        amount: Number(amount) || 0,
+        time: String(time || '')
+      };
+      w.entries.push(entry);
+      return entry;
+    }
+
+    function findEntry(id) {
+      for (var key in db.weeks) {
+        if (!Object.prototype.hasOwnProperty.call(db.weeks, key)) continue;
+        var list = db.weeks[key].entries || [];
+        for (var i = 0; i < list.length; i++) if (list[i].id === id) return list[i];
+      }
+      return null;
+    }
+
+    // ---------------- 요약
+
+    function summary(key, today) {
+      var monday = parseIso(key) || mondayOf(today);
+      var friday = addDays(monday, 4);
+      var record = weekOrNull(key) || { budget: db.defaultBudget, entries: [] };
+      var entries = record.entries || [];
+      var budget = Number(record.budget) || 0;
+
+      var spent = 0;
+      for (var i = 0; i < entries.length; i++) spent += Number(entries[i].amount) || 0;
+
+      var remain = budget - spent;
+      var dailyBase = Math.round(budget / 5);
+      var percent = budget <= 0 ? 0 : Math.round(spent * 100 / budget);
+
+      var todayIso = isoOf(today);
+      var todayInWeek = todayIso >= isoOf(monday) && todayIso <= isoOf(friday);
+      var todayIndex = todayInWeek ? (today.getDay() + 6) % 7 : -1;
+      var daysLeft = todayInWeek ? 5 - todayIndex : (todayIso < isoOf(monday) ? 5 : 0);
+      var perDayLeft = remain > 0 && daysLeft > 0 ? Math.floor(remain / daysLeft) : 0;
+
+      var days = [];
+      for (var d = 0; d < 5; d++) {
+        var dayDate = addDays(monday, d);
+        var dayEntries = entries.filter(function (entry) {
+          var idx = parseIso(entry.date) ? (parseIso(entry.date).getDay() + 6) % 7 : -1;
+          return idx >= 5 ? d === 4 : idx === d;
+        }).sort(function (a, b) {
+          if (a.date !== b.date) return a.date < b.date ? -1 : 1;
+          if ((a.time || '') !== (b.time || '')) return (a.time || '') < (b.time || '') ? -1 : 1;
+          return 0;
+        });
+        var daySpent = 0;
+        for (var j = 0; j < dayEntries.length; j++) daySpent += Number(dayEntries[j].amount) || 0;
+        days.push({
+          index: d,
+          date: isoOf(dayDate),
+          mmdd: mmddOf(dayDate),
+          weekday: weekdayKo(dayDate),
+          isToday: isoOf(dayDate) === todayIso,
+          spent: daySpent,
+          entries: dayEntries.map(function (entry) {
+            var ed = parseIso(entry.date) || dayDate;
+            return {
+              id: entry.id,
+              date: entry.date,
+              place: entry.place || '',
+              amount: Number(entry.amount) || 0,
+              time: entry.time || '',
+              mmdd: mmddOf(ed),
+              weekend: (ed.getDay() === 0 || ed.getDay() === 6),
+              weekday: weekdayKo(ed)
+            };
+          })
+        });
+      }
+
+      var todaySpent = 0;
+      for (var k = 0; k < entries.length; k++) {
+        if (entries[k].date === todayIso) todaySpent += Number(entries[k].amount) || 0;
+      }
+
+      return {
+        key: key,
+        monday: monday,
+        friday: friday,
+        budget: budget,
+        spent: spent,
+        remain: remain,
+        percent: percent,
+        dailyBase: dailyBase,
+        daysLeft: daysLeft,
+        perDayLeft: perDayLeft,
+        todayInWeek: todayInWeek,
+        todaySpent: todaySpent,
+        todayBase: dailyBase,
+        todayRemain: dailyBase - todaySpent,
+        overspent: spent > budget,
+        budgetIsCustom: budget !== db.defaultBudget,
+        days: days
+      };
+    }
+
+    function rangeLabel(monday, friday) {
+      var left = (monday.getMonth() + 1) + '.' + monday.getDate() + '(' + weekdayKo(monday) + ')';
+      var right = monday.getMonth() === friday.getMonth()
+        ? friday.getDate() + '(' + weekdayKo(friday) + ')'
+        : (friday.getMonth() + 1) + '.' + friday.getDate() + '(' + weekdayKo(friday) + ')';
+      return left + ' ~ ' + right;
+    }
+
+    function badgeFor(diff) {
+      if (diff === 0) return '이번 주';
+      if (diff === -1) return '지난 주';
+      if (diff === 1) return '다음 주';
+      return diff < 0 ? (-diff) + '주 전' : diff + '주 후';
+    }
+
+    function daysBetween(a, b) {
+      return Math.round((b.getTime() - a.getTime()) / 86400000);
+    }
+
+    function buildState() {
+      load();
+      var today = todayDate();
+      var todayIso = isoOf(today);
+      var todayMonday = mondayOf(today);
+      if (!db.selected) db.selected = isoOf(todayMonday);
+      var s = summary(db.selected, today);
+      var diff = Math.round(daysBetween(todayMonday, s.monday) / 7);
+
+      var weeksWithData = [];
+      for (var key in db.weeks) {
+        if (!Object.prototype.hasOwnProperty.call(db.weeks, key)) continue;
+        var e = db.weeks[key].entries || [];
+        if (e.length) weeksWithData.push(key);
+      }
+
+      return {
+        ok: true,
+        today: todayIso,
+        todayLabel: (today.getMonth() + 1) + '월 ' + today.getDate() + '일 ' + weekdayKo(today) + '요일',
+        todayWeek: isoOf(todayMonday),
+        selected: s.key,
+        defaultBudget: db.defaultBudget,
+        appVersion: '1.0.1-local',
+        week: {
+          key: s.key,
+          monday: isoOf(s.monday),
+          friday: isoOf(s.friday),
+          range: rangeLabel(s.monday, s.friday),
+          badge: badgeFor(diff),
+          relation: diff === 0 ? 'current' : (diff < 0 ? 'past' : 'future'),
+          budget: s.budget,
+          spent: s.spent,
+          remain: s.remain,
+          percent: s.percent,
+          dailyBase: s.dailyBase,
+          daysLeft: s.daysLeft,
+          perDayLeft: s.perDayLeft,
+          todayInWeek: s.todayInWeek,
+          todaySpent: s.todaySpent,
+          todayBase: s.todayBase,
+          todayRemain: s.todayRemain,
+          overspent: s.overspent,
+          budgetIsCustom: s.budgetIsCustom,
+          days: s.days,
+          weeksWithData: weeksWithData
+        }
+      };
+    }
+
+    // ---------------- 문자 파서 (CardSmsParser 축소판)
+
+    var BAD_AMOUNT_BEFORE = ['잔액', '누적', '잔여', '한도', '포인트', '적립', '합계', '총액', '이용가능', '가능금액'];
+
+    var KEYWORDS = ['Web발신', 'web발신', 'WEB발신', '웹발신', '승인취소', '부분취소', '매입취소',
+      '승인번호', '승인', '취소', '거절', '일시불', '할부', '무이자', '유이자',
+      '국내', '해외', '정상', '결제', '이용', '완료', '사용내역', '내역', '금액',
+      '잔액', '누적', '포인트', '한도', '알림', '안내', '입니다', '님',
+      '체크카드', '신용카드', '법인카드', '개인카드', '직불카드', '체크', '카드'];
+
+    var ISSUERS = ['신한카드', '삼성카드', '현대카드', '국민카드', 'KB국민카드', '롯데카드', '하나카드',
+      '우리카드', '농협카드', 'NH카드', '비씨카드', 'BC카드', 'IBK카드', '기업카드',
+      '카카오뱅크', '카카오카드', '토스뱅크', '토스카드', '케이뱅크', '씨티카드',
+      '우체국카드', '새마을금고', '수협카드', '광주카드', '전북카드', '제주카드'];
+
+    var ISSUER_SHORT = ['신한', '삼성', '현대', '국민', '롯데', '하나', '우리', '농협', '비씨', 'BC', 'NH', 'KB', 'IBK'];
+
+    function normalizeSms(raw) {
+      return String(raw || '')
+        .replace(/\u00A0/g, ' ')
+        .replace(/　/g, ' ')
+        .replace(/，/g, ',')
+        .replace(/．/g, '.')
+        .replace(/：/g, ':')
+        .replace(/\r\n/g, '\n')
+        .replace(/\r/g, '\n');
+    }
+
+    function replaceAll(text, needle, repl) {
+      if (!needle) return text;
+      return text.split(needle).join(repl);
+    }
+
+    function containsAny(text, list) {
+      for (var i = 0; i < list.length; i++) if (text.indexOf(list[i]) >= 0) return true;
+      return false;
+    }
+
+    function safeDate(y, m, d) {
+      if (y < 1900 || y > 2200 || m < 1 || m > 12 || d < 1 || d > 31) return null;
+      var date = new Date(y, m - 1, d);
+      if (date.getFullYear() !== y || date.getMonth() !== m - 1 || date.getDate() !== d) return null;
+      return date;
+    }
+
+    function resolveYear(month, day, today) {
+      var thisYear = safeDate(today.getFullYear(), month, day);
+      if (!thisYear) return null;
+      var diff = daysBetween(today, thisYear);
+      var candidate;
+      if (diff > 180) candidate = safeDate(today.getFullYear() - 1, month, day) || thisYear;
+      else if (-diff > 300) candidate = safeDate(today.getFullYear() + 1, month, day) || thisYear;
+      else candidate = thisYear;
+      var back = daysBetween(today, candidate);
+      return (back >= -400 && back <= 400) ? candidate : thisYear;
+    }
+
+    function findTime(text) {
+      var re = /(\d{1,2})\s*:\s*(\d{2})/g, m;
+      while ((m = re.exec(text))) {
+        var h = Number(m[1]), mi = Number(m[2]);
+        var after = text.charAt(m.index + m[0].length);
+        if (/\d/.test(after)) continue;
+        if (h >= 0 && h <= 23 && mi >= 0 && mi <= 59) return pad2(h) + ':' + pad2(mi);
+      }
+      return null;
+    }
+
+    function findDate(text, today) {
+      var m = /(20\d{2})\s*[.\-\/년]\s*(\d{1,2})\s*[.\-\/월]\s*(\d{1,2})\s*일?/.exec(text);
+      if (m) return safeDate(Number(m[1]), Number(m[2]), Number(m[3]));
+
+      m = /(\d{1,2})\s*월\s*(\d{1,2})\s*일/.exec(text);
+      if (m) return resolveYear(Number(m[1]), Number(m[2]), today);
+
+      var re = /(\d{1,2})\s*[\/.]\s*(\d{1,2})/g;
+      while ((m = re.exec(text))) {
+        var pre = m.index > 0 ? text.charAt(m.index - 1) : '';
+        var post = text.charAt(m.index + m[0].length);
+        if (/[\d:.,\/\-]/.test(pre)) continue;
+        if (/\d/.test(post)) continue;
+        var mo = Number(m[1]), d = Number(m[2]);
+        if (mo > 12 && d >= 1 && d <= 12) { var swap = mo; mo = d; d = swap; }
+        return resolveYear(mo, d, today);
+      }
+      return null;
+    }
+
+    function findAmount(text) {
+      var hits = [], m;
+
+      var reWon = /(\d{1,3}(?:,\d{3})+|\d{4,9})\s*원/g;
+      while ((m = reWon.exec(text))) {
+        var start = m.index;
+        if (start > 0 && /[\d,]/.test(text.charAt(start - 1))) continue;
+        var value = Number(m[1].replace(/,/g, ''));
+        if (!(value > 0)) continue;
+        var score = m[1].indexOf(',') >= 0 ? 2 : 0;
+        var after = text.slice(start + m[0].length, start + m[0].length + 14);
+        if (/일시불|할부/.test(after)) score += 3;
+        var before = text.slice(Math.max(0, start - 8), start);
+        if (containsAny(before, BAD_AMOUNT_BEFORE)) score -= 12;
+        hits.push({ value: value, text: m[0], start: start, score: score });
+      }
+
+      if (!hits.length) {
+        var reNear = /(\d{1,3}(?:,\d{3})+|\d{4,9})(?=\s*(?:일시불|할부|승인|결제))/g;
+        while ((m = reNear.exec(text))) {
+          var v2 = Number(m[1].replace(/,/g, ''));
+          if (!(v2 > 0)) continue;
+          var before2 = text.slice(Math.max(0, m.index - 8), m.index);
+          hits.push({
+            value: v2, text: m[0], start: m.index,
+            score: containsAny(before2, BAD_AMOUNT_BEFORE) ? -12 : 1
+          });
+        }
+      }
+
+      if (!hits.length) {
+        var reComma = /(\d{1,3}(?:,\d{3})+)/g;
+        while ((m = reComma.exec(text))) {
+          var v3 = Number(m[1].replace(/,/g, ''));
+          if (!(v3 > 0)) continue;
+          var before3 = text.slice(Math.max(0, m.index - 8), m.index);
+          hits.push({
+            value: v3, text: m[0], start: m.index,
+            score: containsAny(before3, BAD_AMOUNT_BEFORE) ? -12 : 0
+          });
+        }
+      }
+
+      if (!hits.length) return null;
+      hits.sort(function (a, b) {
+        if (b.score !== a.score) return b.score - a.score;
+        return a.start - b.start;
+      });
+      var best = hits[0];
+      return best.score > -10 ? best : null;
+    }
+
+    function scorePlace(s) {
+      if (s.length < 2 || s.length > 32) return -1;
+      for (var i = 0; i < ISSUER_SHORT.length; i++) {
+        if (ISSUER_SHORT[i].toLowerCase() === s.toLowerCase()) return -1;
+      }
+      if (s.indexOf('*') >= 0) return -1;
+      if ((s.match(/[가-힣A-Za-z]/g) || []).length < 2) return -1;
+      if (/^[\d\s]+$/.test(s)) return -1;
+      var score = 0;
+      if (/[가-힣]/.test(s)) score += 4;
+      if (/[A-Za-z]{2,}/.test(s)) score += 2;
+      if (!/\d/.test(s)) score += 2; else score -= 1;
+      if (s.length >= 3 && s.length <= 20) score += 1;
+      if (!/\d/.test(s) && s === s.toUpperCase() && s.length <= 12) score -= 4;
+      return score;
+    }
+
+    function findPlace(text, amount, time) {
+      var lines = text.split('\n').map(function (l) { return l.trim(); }).filter(function (l) { return l; });
+      var dateTexts = [];
+      var m;
+      m = /(20\d{2})\s*[.\-\/년]\s*(\d{1,2})\s*[.\-\/월]\s*(\d{1,2})\s*일?/.exec(text);
+      if (m) dateTexts.push(m[0].trim());
+      m = /(\d{1,2})\s*월\s*(\d{1,2})\s*일/.exec(text);
+      if (m) dateTexts.push(m[0].trim());
+      if (!dateTexts.length) {
+        m = /(\d{1,2})\s*[\/.]\s*(\d{1,2})/.exec(text);
+        if (m) dateTexts.push(m[0].trim());
+      }
+
+      var best = '', bestScore = -1e9;
+      for (var i = 0; i < lines.length; i++) {
+        var line = lines[i];
+        var hadMerchantLabel = /^(?:가맹점|사용처|이용처|상호|가맹점명)\s*[:：]?\s*/.test(line);
+        var s = line.replace(/^(?:가맹점|사용처|이용처|상호|가맹점명)\s*[:：]?\s*/, '');
+        s = s.replace(/\[[^\]\n]{0,28}\]/g, ' ');
+        s = s.replace(/\d[\d*]{1,5}(?:-[\d*]{1,6}){2,4}/g, ' ');
+        if (amount) s = replaceAll(s, amount.text, ' ');
+        if (time) s = replaceAll(s, time, ' ');
+        for (var t = 0; t < dateTexts.length; t++) s = replaceAll(s, dateTexts[t], ' ');
+        s = s.replace(/[가-힣A-Za-z]{0,4}\*{1,4}[가-힣A-Za-z]{0,4}님?/g, ' ');
+        s = s.replace(/\*{2,}/g, ' ');
+        s = s.replace(/\d+\s*개월/g, ' ');
+        for (var a = 0; a < ISSUERS.length; a++) s = replaceAll(s, ISSUERS[a], ' ');
+        for (var b = 0; b < KEYWORDS.length; b++) s = replaceAll(s, KEYWORDS[b], ' ');
+        s = s.replace(/\d{4,}/g, ' ');
+        s = s.replace(/[,，]/g, ' ');
+        s = s.replace(/\s+/g, ' ');
+        s = s.replace(/^[\s:·\-|.\/\[\]()*_><]+/, '').replace(/[\s:·\-|.\/\[\]()*_><]+$/, '');
+
+        var score = scorePlace(s);
+        if (score < 0) continue;
+        if (hadMerchantLabel) score += 6;
+        if (score > bestScore || (score === bestScore && s.length > best.length)) {
+          best = s;
+          bestScore = score;
+        }
+      }
+      return best;
+    }
+
+    function parseSms(raw, todayOverride) {
+      var today = todayOverride || todayDate();
+      var text = normalizeSms(raw);
+      var cancelled = text.indexOf('취소') >= 0;
+      var amountHit = findAmount(text);
+      var time = findTime(text);
+      var warning = [];
+
+      var date = findDate(text, today);
+      if (!date) {
+        warning.push('날짜를 읽지 못해 오늘 날짜로 등록합니다');
+        date = today;
+      }
+
+      var place = findPlace(text, amountHit, time);
+      if (!place) warning.push('사용처를 읽지 못했습니다 — 직접 입력해 주세요');
+
+      var amount = amountHit ? amountHit.value : 0;
+      if (amount <= 0) warning.push('금액을 찾지 못했습니다');
+
+      return {
+        ok: amount > 0 && !cancelled,
+        cancelled: cancelled,
+        amount: amount,
+        date: date,
+        place: place,
+        time: time || '',
+        warning: warning.join(' / ')
+      };
+    }
+
+    function parseResult(raw) {
+      var p = parseSms(raw);
+      var d = p.date;
+      return {
+        ok: p.ok,
+        cancelled: p.cancelled,
+        amount: p.amount,
+        date: d ? isoOf(d) : null,
+        mmdd: d ? mmddOf(d) : '',
+        weekday: d ? weekdayKo(d) : '',
+        weekend: d ? (d.getDay() === 0 || d.getDay() === 6) : false,
+        weekKey: d ? isoOf(mondayOf(d)) : '',
+        place: p.place || '',
+        time: p.time,
+        warning: p.warning,
+        today: isoOf(todayDate())
+      };
+    }
+
+    // ---------------- 다리와 같은 이름의 함수들
+
+    function appReady() { return buildState(); }
+
+    function selectWeek(key) {
+      var d = parseIso(key);
+      if (d) db.selected = isoOf(mondayOf(d));
+      return buildState();
+    }
+
+    function shiftWeek(weeks) {
+      var d = parseIso(db.selected) || mondayOf(todayDate());
+      db.selected = isoOf(addDays(d, 7 * (Number(weeks) || 0)));
+      return buildState();
+    }
+
+    function goToday() {
+      db.selected = isoOf(mondayOf(todayDate()));
+      return buildState();
+    }
+
+    function setBudget(amount) {
+      var v = Math.max(0, Number(amount) || 0);
+      weekOrCreate(db.selected).budget = v;
+      save();
+      return buildState();
+    }
+
+    function resetWeek() {
+      var w = weekOrCreate(db.selected);
+      w.entries = [];
+      w.budget = db.defaultBudget;
+      save();
+      return buildState();
+    }
+
+    function addEntry(dateKey, place, amount, time) {
+      var d = parseIso(dateKey);
+      var v = Number(amount) || 0;
+      if (d && v > 0) {
+        addEntryRaw(d, place, v, time);
+        db.selected = weekKeyOf(d);
+        save();
+      }
+      return buildState();
+    }
+
+    function updateEntry(id, dateKey, place, amount, time) {
+      var d = parseIso(dateKey);
+      var v = Number(amount) || 0;
+      var entry = findEntry(id);
+      if (entry && d && v > 0) {
+        var oldKey = weekKeyOf(parseIso(entry.date) || d);
+        var newKey = weekKeyOf(d);
+        if (oldKey !== newKey) {
+          var old = weekOrNull(oldKey);
+          if (old && old.entries) {
+            old.entries = old.entries.filter(function (e) { return e.id !== id; });
+          }
+        }
+        entry.date = isoOf(d);
+        entry.place = String(place || '').trim();
+        entry.amount = v;
+        entry.time = String(time || '');
+        var target = weekOrCreate(newKey);
+        if (!target.entries.some(function (e) { return e.id === id; })) target.entries.push(entry);
+        db.selected = newKey;
+        save();
+      }
+      return buildState();
+    }
+
+    function deleteEntry(id) {
+      for (var key in db.weeks) {
+        if (!Object.prototype.hasOwnProperty.call(db.weeks, key)) continue;
+        var list = db.weeks[key].entries || [];
+        var idx = -1;
+        for (var i = 0; i < list.length; i++) if (list[i].id === id) { idx = i; break; }
+        if (idx >= 0) {
+          list.splice(idx, 1);
+          save();
+          break;
+        }
+      }
+      return buildState();
+    }
+
+    function parseSmsBridge(text) { return parseResult(text); }
+
+    load();
+
+    return {
+      appReady: appReady,
+      getState: appReady,
+      selectWeek: selectWeek,
+      shiftWeek: shiftWeek,
+      goToday: goToday,
+      setBudget: setBudget,
+      resetWeek: resetWeek,
+      addEntry: addEntry,
+      updateEntry: updateEntry,
+      deleteEntry: deleteEntry,
+      parseSms: parseSmsBridge,
+      debugParseSms: parseSms
+    };
+  })();
+
+  function localCall(name, args) {
+    var fn = Local[name];
+    if (typeof fn !== 'function') return null;
+    try {
+      return fn.apply(Local, args || []);
+    } catch (e) {
+      console.error('local ' + name, e);
+      return null;
+    }
+  }
+
+  // 테스트에서 JS 파서를 직접 확인할 수 있게 열어 둔다 (앱 동작에는 영향 없음)
+  window.__corpcardLocal = Local;
 
   // ------------------------------------------------------------ 숫자·문자
 
@@ -206,10 +888,17 @@
       (w.days || []).map(dayHtml).join('');
   }
 
+  function modeNoteHtml() {
+    if (MODE !== 'local') return '';
+    var detail = bridgeError ? ' (' + bridgeError.slice(0, 60) + ')' : '';
+    return '<div class="mode-note" title="' + esc(bridgeError) + '">' +
+      '기기 저장 모드 — 앱 연결이 없어 이 브라우저에만 기록합니다' + esc(detail) + '</div>';
+  }
+
   function render() {
     if (!state) return;
     var y = window.scrollY;
-    appEl.innerHTML = summaryHtml() + daysHtml();
+    appEl.innerHTML = modeNoteHtml() + summaryHtml() + daysHtml();
     window.scrollTo(0, y);
   }
 
@@ -334,9 +1023,22 @@
     }
   }
 
-  // ------------------------------------------------------------ 내역 추가·수정
+  // ------------------------------------------------------------ 내역 추가·수정·직접 입력
 
-  function entrySheet(entry, dateKey) {
+  function todayInShownWeek() {
+    if (!state) return null;
+    var w = state.week;
+    var t = isoOf(todayDate());
+    return (t >= w.monday && t <= w.friday) ? t : null;
+  }
+
+  function manualSheet() {
+    if (!state) { toast('잠시 후 다시 눌러 주세요'); return; }
+    // 하단 '직접 입력' — 오늘이 이번 주 평일이면 오늘, 아니면 그 주 월요일
+    entrySheet(null, todayInShownWeek() || state.week.monday, '직접 입력');
+  }
+
+  function entrySheet(entry, dateKey, titleOverride) {
     var editing = !!entry;
     var w = state.week;
     var date = editing ? entry.date : (dateKey || w.days[0].date);
@@ -347,8 +1049,10 @@
 
     openSheet('' +
       '<div class="sheet-grip"></div>' +
-      '<div class="sheet-title">' + (editing ? '내역 수정' : '내역 추가') + '</div>' +
-      '<div class="sheet-desc">' + (editing ? '금액이나 사용처를 고쳐 저장하세요.' : '이번 주 ' + esc(w.range) + ' 안에서 고를 수 있습니다.') + '</div>' +
+      '<div class="sheet-title">' + esc(titleOverride || (editing ? '내역 수정' : '내역 추가')) + '</div>' +
+      '<div class="sheet-desc">' + (editing
+        ? '금액이나 사용처를 고쳐 저장하세요.'
+        : '이번 주 ' + esc(w.range) + ' 안에서 고를 수 있습니다.') + '</div>' +
       '<div class="field"><div class="field-label">사용처</div>' +
         '<input id="fPlace" class="input" value="' + esc(editing ? entry.place : '') + '" placeholder="예: 뚱이한우국밥"></div>' +
       '<div class="field-2">' +
@@ -484,10 +1188,14 @@
         break;
       case 'paste':
         if (window.CardBridge && window.CardBridge.requestClipboard) {
-          window.CardBridge.requestClipboard();
-          toast('클립보드에서 가져오는 중…');
+          try {
+            window.CardBridge.requestClipboard();
+            toast('클립보드에서 가져오는 중…');
+          } catch (e) {
+            toast('입력창을 길게 눌러 붙여넣어 주세요');
+          }
         } else {
-          toast('이 화면에서는 붙여넣기를 쓸 수 없습니다');
+          toast('입력창을 길게 눌러 붙여넣어 주세요');
         }
         break;
       case 'clearSms':
@@ -535,10 +1243,29 @@
   function boot() {
     if (booted) return;
     booted = true;
-    var view = call('appReady', []);
-    if (view) { applyState(view); return; }
-    if (window.__PREVIEW_STATE__) { applyState(window.__PREVIEW_STATE__); return; }
-    appEl.innerHTML = '<section class="card summary"><div class="remain-label">불러오는 중…</div></section>';
+
+    // 1) 안드로이드 다리
+    try {
+      var view = callBridge('appReady', []);
+      if (view && view.week) { MODE = 'bridge'; applyState(view); return; }
+    } catch (e) {
+      bridgeError = String((e && e.message) || e);
+      console.error('appReady 실패 — 기기 저장 모드로 시작합니다', e);
+    }
+
+    // 2) 미리보기용 상태
+    if (window.__PREVIEW_STATE__) { MODE = 'preview'; applyState(window.__PREVIEW_STATE__); return; }
+
+    // 3) 이 파일 안의 저장소 (다리가 없어도 화면이 멈추지 않는다)
+    MODE = 'local';
+    var local = localCall('appReady', []);
+    if (local && local.week) { applyState(local); return; }
+
+    // 4) 그마저 안 되면 안내 카드 (무한 '불러오는 중…' 은 없다)
+    appEl.innerHTML = '<section class="card summary">' +
+      '<div class="remain-label">화면을 열지 못했습니다</div>' +
+      '<div class="remain-note">앱을 다시 실행해 주세요. 계속되면 앱을 지우고 다시 설치해 주세요.</div>' +
+      '</section>';
   }
 
   window.addEventListener('load', boot);
@@ -546,4 +1273,6 @@
   else document.addEventListener('DOMContentLoaded', boot);
 
   document.getElementById('openSms').addEventListener('click', function () { smsSheet(''); });
+  var openEntry = document.getElementById('openEntry');
+  if (openEntry) openEntry.addEventListener('click', function () { manualSheet(); });
 })();
