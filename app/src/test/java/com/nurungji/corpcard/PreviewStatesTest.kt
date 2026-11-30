@@ -72,7 +72,7 @@ class PreviewStatesTest {
 
     @Test
     fun `문자 파싱 결과 고정본을 만든다`() {
-        val sms = "[Web발신]\nMY COMPANY 9819 승인\n홍*동님\n11/30 08:32\n20,000원 일시불\n뚱이한우국밥"
+        val sms = "[Web발신]\nMY COMPANY 1234 승인\n홍*동님\n11/30 08:32\n20,000원 일시불\n뚱이한우국밥"
         val parsed = CardSmsParser.parse(sms, today)
         val dir = System.getProperty("corpcard.projectDir")?.let { File(it) } ?: return
         File(dir, "preview_parsed.json").writeText(StateJson.parseResult(parsed, today), Charsets.UTF_8)

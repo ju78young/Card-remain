@@ -19,7 +19,7 @@ class CardSmsParserTest {
     fun `대표적인 승인 문자에서 날짜 요일 사용처 금액을 뽑는다`() {
         val sms = """
             [Web발신]
-            MY COMPANY 9819 승인
+            MY COMPANY 1234 승인
             홍*동님
             11/30 08:32
             20,000원 일시불
@@ -38,7 +38,7 @@ class CardSmsParserTest {
 
     @Test
     fun `Web발신 줄이 없어도 같게 읽는다`() {
-        val r = parse("MY COMPANY 9819 승인\n홍*동님\n11/30 08:32\n20,000원 일시불\n뚱이한우국밥")
+        val r = parse("MY COMPANY 1234 승인\n홍*동님\n11/30 08:32\n20,000원 일시불\n뚱이한우국밥")
         assertEquals(20_000, r.amount)
         assertEquals("뚱이한우국밥", r.place)
         assertEquals(LocalDate.of(2026, 11, 30), r.date)

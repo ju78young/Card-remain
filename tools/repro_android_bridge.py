@@ -51,7 +51,7 @@ window.CardBridge = {
 };
 """
 
-SMS = "알림\n[Web발신]\nMY COMPANY 9819 승인\n홍*동님\n11/30 08:32\n20,000원 일시불\n뚱이한우국밥"
+SMS = "알림\n[Web발신]\nMY COMPANY 1234 승인\n홍*동님\n11/30 08:32\n20,000원 일시불\n뚱이한우국밥"
 
 
 def main():

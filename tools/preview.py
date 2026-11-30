@@ -90,7 +90,7 @@ def main():
                 page.click("#openSms")
                 page.fill(
                     "#smsText",
-                    "[Web발신]\nMY COMPANY 9819 승인\n홍*동님\n11/30 08:32\n20,000원 일시불\n뚱이한우국밥",
+                    "[Web발신]\nMY COMPANY 1234 승인\n홍*동님\n11/30 08:32\n20,000원 일시불\n뚱이한우국밥",
                 )
                 page.wait_for_timeout(250)
                 page.screenshot(path=str(ROOT / "preview_sms.png"))

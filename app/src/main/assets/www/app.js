@@ -936,7 +936,7 @@
       '<div class="sheet-grip"></div>' +
       '<div class="sheet-title">카드 승인 문자 등록</div>' +
       '<div class="sheet-desc">승인 문자를 그대로 붙여넣으면 날짜·사용처·금액을 자동으로 읽습니다.</div>' +
-      '<textarea id="smsText" class="sms-area" placeholder="[Web발신]\nMY COMPANY 9819 승인\n홍*동님\n11/30 08:32\n20,000원 일시불\n뚱이한우국밥">' + esc(text || '') + '</textarea>' +
+      '<textarea id="smsText" class="sms-area" placeholder="[Web발신]\nMY COMPANY 1234 승인\n홍*동님\n11/30 08:32\n20,000원 일시불\n뚱이한우국밥">' + esc(text || '') + '</textarea>' +
       '<div class="row-btns">' +
         '<button class="ghost-btn" data-act="paste">📋 붙여넣기</button>' +
         '<button class="ghost-btn" data-act="clearSms">지우기</button>' +
