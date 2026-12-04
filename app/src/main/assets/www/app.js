@@ -1461,6 +1461,14 @@
 
   // ------------------------------------------------------------ 내보내기 흐름
 
+  function weekRangeOf(key) {
+    if (!state) return '';
+    if (!key || key === state.week.key) return state.week.range;
+    var list = state.history || [];
+    for (var i = 0; i < list.length; i++) if (list[i].key === key) return list[i].range;
+    return '';
+  }
+
   function exportZip(key) {
     var target = key || state.week.key;
     var r = call('createReceiptZip', [target]);
@@ -1474,7 +1482,7 @@
           '<span class="pill good">' + esc(r.sizeLabel) + '</span></div>' +
         '<div class="result-place">' + esc(r.name) + '</div>' +
       '</div>' +
-      '<div class="sheet-desc">' + esc(state.week.relation === 'current' && target === state.week.key ? state.week.range : '') + '</div>' +
+      '<div class="sheet-desc">' + esc(weekRangeOf(target)) + ' · 경리에게 그대로 보내면 됩니다</div>' +
       '<div class="sheet-btns">' +
         '<button class="solid-btn" data-act="saveExport" data-name="' + esc(r.name) + '" data-kind="zip">폰에 저장</button>' +
         '<button class="ghost-btn" data-act="shareExport" data-name="' + esc(r.name) + '" data-kind="zip">공유</button>' +
