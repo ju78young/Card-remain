@@ -13,6 +13,11 @@
   var state = null;
   var toastTimer = null;
 
+  // 'week' | 'history' — 위쪽 탭
+  var view = 'week';
+  // PDF 로 만들 때 영수증 사진을 함께 넣을지 (기본: 함께)
+  var pdfInclude = true;
+
   // 'bridge' = 안드로이드(Kotlin) 다리, 'local' = 이 파일 안의 저장소
   var MODE = 'unknown';
   var bridgeError = '';
@@ -108,9 +113,10 @@
   // ------------------------------------------------------------ JS 저장소(폴백)
   // Kotlin 의 BudgetBook/StateJson/CardSmsParser 와 같은 결과를 내는 축소판.
   // 다리가 죽어도 앱을 쓸 수 있게 하고, 다리가 살아나면 쓰이지 않는다.
+  // (영수증 파일과 ZIP·PDF 내보내기는 기기 저장이 필요하므로 다리에서만 된다)
 
   var Local = (function () {
-    var KEY = 'corpcard.local.v1';
+    var KEY = 'corpcard.local.v2';
     var DEFAULT_BUDGET = 120000;
     var db = null;
 
@@ -148,7 +154,7 @@
     function weekOrCreate(key) {
       var w = db.weeks[key];
       if (!w || typeof w !== 'object') {
-        w = { budget: db.defaultBudget, entries: [] };
+        w = { budget: db.defaultBudget, entries: [], closed: false, savedAt: '' };
         db.weeks[key] = w;
       }
       if (!w.entries) w.entries = [];
@@ -172,7 +178,8 @@
         date: isoOf(date),
         place: String(place || '').trim(),
         amount: Number(amount) || 0,
-        time: String(time || '')
+        time: String(time || ''),
+        receipts: []
       };
       w.entries.push(entry);
       return entry;
@@ -187,12 +194,27 @@
       return null;
     }
 
+    function findWeekOfEntry(id) {
+      for (var key in db.weeks) {
+        if (!Object.prototype.hasOwnProperty.call(db.weeks, key)) continue;
+        var list = db.weeks[key].entries || [];
+        for (var i = 0; i < list.length; i++) if (list[i].id === id) return db.weeks[key];
+      }
+      return null;
+    }
+
+    function receiptCountOf(entries) {
+      var n = 0;
+      for (var i = 0; i < entries.length; i++) n += (entries[i].receipts || []).length;
+      return n;
+    }
+
     // ---------------- 요약
 
     function summary(key, today) {
       var monday = parseIso(key) || mondayOf(today);
       var friday = addDays(monday, 4);
-      var record = weekOrNull(key) || { budget: db.defaultBudget, entries: [] };
+      var record = weekOrNull(key) || { budget: db.defaultBudget, entries: [], closed: false, savedAt: '' };
       var entries = record.entries || [];
       var budget = Number(record.budget) || 0;
 
@@ -229,6 +251,7 @@
           weekday: weekdayKo(dayDate),
           isToday: isoOf(dayDate) === todayIso,
           spent: daySpent,
+          receiptCount: receiptCountOf(dayEntries),
           entries: dayEntries.map(function (entry) {
             var ed = parseIso(entry.date) || dayDate;
             return {
@@ -239,7 +262,8 @@
               time: entry.time || '',
               mmdd: mmddOf(ed),
               weekend: (ed.getDay() === 0 || ed.getDay() === 6),
-              weekday: weekdayKo(ed)
+              weekday: weekdayKo(ed),
+              receipts: entry.receipts || []
             };
           })
         });
@@ -267,6 +291,10 @@
         todayRemain: dailyBase - todaySpent,
         overspent: spent > budget,
         budgetIsCustom: budget !== db.defaultBudget,
+        closed: !!record.closed,
+        savedAt: record.savedAt || '',
+        entryCount: entries.length,
+        receiptCount: receiptCountOf(entries),
         days: days
       };
     }
@@ -288,6 +316,41 @@
 
     function daysBetween(a, b) {
       return Math.round((b.getTime() - a.getTime()) / 86400000);
+    }
+
+    function historyList(today) {
+      var thisMonday = mondayOf(today);
+      var list = [];
+      for (var key in db.weeks) {
+        if (!Object.prototype.hasOwnProperty.call(db.weeks, key)) continue;
+        var monday = parseIso(key);
+        if (!monday) continue;
+        var record = db.weeks[key];
+        var entries = record.entries || [];
+        var isCurrentClosed = !!record.closed && isoOf(monday) === isoOf(thisMonday);
+        if (monday > thisMonday) continue;
+        if (isoOf(monday) === isoOf(thisMonday) && !isCurrentClosed) continue;
+        if (!entries.length && !record.closed) continue;
+        var spent = 0;
+        for (var i = 0; i < entries.length; i++) spent += Number(entries[i].amount) || 0;
+        var budget = Number(record.budget) || 0;
+        list.push({
+          key: key,
+          monday: isoOf(monday),
+          friday: isoOf(addDays(monday, 4)),
+          range: rangeLabel(monday, addDays(monday, 4)),
+          badge: badgeFor(Math.round(daysBetween(thisMonday, monday) / 7)),
+          budget: budget,
+          spent: spent,
+          remain: budget - spent,
+          count: entries.length,
+          receiptCount: receiptCountOf(entries),
+          closed: !!record.closed,
+          savedAt: record.savedAt || ''
+        });
+      }
+      list.sort(function (a, b) { return a.monday < b.monday ? 1 : (a.monday > b.monday ? -1 : 0); });
+      return list;
     }
 
     function buildState() {
@@ -313,7 +376,7 @@
         todayWeek: isoOf(todayMonday),
         selected: s.key,
         defaultBudget: db.defaultBudget,
-        appVersion: '1.0.1-local',
+        appVersion: '1.1.0-local',
         week: {
           key: s.key,
           monday: isoOf(s.monday),
@@ -334,9 +397,14 @@
           todayRemain: s.todayRemain,
           overspent: s.overspent,
           budgetIsCustom: s.budgetIsCustom,
+          closed: s.closed,
+          savedAt: s.savedAt,
+          entryCount: s.entryCount,
+          receiptCount: s.receiptCount,
           days: s.days,
           weeksWithData: weeksWithData
-        }
+        },
+        history: historyList(today)
       };
     }
 
@@ -623,6 +691,34 @@
       var w = weekOrCreate(db.selected);
       w.entries = [];
       w.budget = db.defaultBudget;
+      w.closed = false;
+      w.savedAt = '';
+      save();
+      return buildState();
+    }
+
+    function saveWeek() {
+      var w = weekOrCreate(db.selected);
+      w.closed = true;
+      w.savedAt = isoOf(todayDate());
+      save();
+      return buildState();
+    }
+
+    function startNewWeek() {
+      var w = weekOrCreate(db.selected);
+      w.closed = true;
+      w.savedAt = isoOf(todayDate());
+      db.selected = isoOf(addDays(parseIso(db.selected), 7));
+      weekOrCreate(db.selected);
+      save();
+      return buildState();
+    }
+
+    function reopenWeek() {
+      var w = weekOrCreate(db.selected);
+      w.closed = false;
+      w.savedAt = '';
       save();
       return buildState();
     }
@@ -678,6 +774,15 @@
       return buildState();
     }
 
+    function removeReceipt(entryId, file) {
+      var entry = findEntry(entryId);
+      if (entry && entry.receipts) {
+        entry.receipts = entry.receipts.filter(function (r) { return r.file !== file; });
+        save();
+      }
+      return buildState();
+    }
+
     function parseSmsBridge(text) { return parseResult(text); }
 
     load();
@@ -690,9 +795,13 @@
       goToday: goToday,
       setBudget: setBudget,
       resetWeek: resetWeek,
+      saveWeek: saveWeek,
+      startNewWeek: startNewWeek,
+      reopenWeek: reopenWeek,
       addEntry: addEntry,
       updateEntry: updateEntry,
       deleteEntry: deleteEntry,
+      removeReceipt: removeReceipt,
       parseSms: parseSmsBridge,
       debugParseSms: parseSms
     };
@@ -745,7 +854,13 @@
     toastEl.textContent = msg;
     toastEl.hidden = false;
     clearTimeout(toastTimer);
-    toastTimer = setTimeout(function () { toastEl.hidden = true; }, 1900);
+    toastTimer = setTimeout(function () { toastEl.hidden = true; }, 2200);
+  }
+
+  function receiptLabel(r) {
+    if (r.label) return r.label;
+    if (r.name) return r.name;
+    return r.kind === 'pdf' ? '영수증.pdf' : '영수증 사진';
   }
 
   // ------------------------------------------------------------ 요약 카드
@@ -767,7 +882,7 @@
     if (over) {
       note = '예산보다 ' + won(-w.remain) + ' 더 썼습니다';
     } else if (w.relation === 'past') {
-      note = '지난 주에 쓴 내역입니다';
+      note = w.closed ? '보관한 주 — 언제든 다시 열어 볼 수 있습니다' : '지난 주에 쓴 내역입니다';
     } else if (w.relation === 'future') {
       note = '다음 주에 쓸 수 있는 예산입니다';
     } else if (w.daysLeft > 0) {
@@ -790,7 +905,9 @@
           '</span>' +
         '</div>';
     } else {
-      var relText = w.relation === 'past' ? '지난 주 기록' : (w.relation === 'future' ? '다음 주 예정' : '남은 평일 ' + w.daysLeft + '일');
+      var relText = w.relation === 'past'
+        ? (w.closed ? '보관한 주 기록' : '지난 주 기록')
+        : (w.relation === 'future' ? '다음 주 예정' : '남은 평일 ' + w.daysLeft + '일');
       todayLine =
         '<div class="today-line">' +
           '<div class="tl-main">' +
@@ -808,6 +925,7 @@
           '<div class="week-center">' +
             '<div class="week-range">' + esc(w.range) + '</div>' +
             '<span class="week-badge ' + (w.badge === '이번 주' ? '' : 'other') + '">' + esc(w.badge) + '</span>' +
+            (w.closed ? '<span class="week-badge saved">보관됨</span>' : '') +
           '</div>' +
           '<button class="nav-btn" data-act="next" aria-label="다음 주">›</button>' +
         '</div>' +
@@ -819,7 +937,7 @@
         '</div>' +
 
         '<div class="bar"><div class="bar-fill ' + (over ? 'over' : '') + '" style="width:' + pct + '%"></div></div>' +
-        '<div class="bar-meta"><span>' + (w.percent || 0) + '% 사용</span><span></span></div>' +
+        '<div class="bar-meta"><span>' + (w.percent || 0) + '% 사용</span><span>' + (w.entryCount || 0) + '건 · 영수증 ' + (w.receiptCount || 0) + '장</span></div>' +
 
         '<div class="cells">' +
           '<button class="cell" data-act="budget" style="text-align:left">' +
@@ -836,9 +954,87 @@
 
         '<div class="sum-btns">' +
           '<button class="ghost-btn" data-act="budget">예산 수정</button>' +
-          '<button class="ghost-btn danger" data-act="reset">이번 주 초기화</button>' +
+          '<button class="ghost-btn" data-act="' + (w.closed ? 'reopen' : 'saveWeek') + '">' +
+            (w.closed ? '보관 취소' : '이번 주 보관') + '</button>' +
+        '</div>' +
+        '<div class="sum-sub-btns">' +
+          '<button class="link-btn" data-act="newWeek">새 주 시작</button>' +
+          '<button class="link-btn danger" data-act="reset">이번 주 내용 비우기</button>' +
         '</div>' +
       '</section>';
+  }
+
+  // ------------------------------------------------------------ 내보내기(경리 제출)
+
+  function exportCardHtml(key) {
+    var w = state.week;
+    var sameWeek = !key || key === w.key;
+    var receipts = sameWeek ? (w.receiptCount || 0) : null;
+    var target = sameWeek ? w.key : key;
+    return '' +
+      '<section class="card export">' +
+        '<div class="section-head">' +
+          '<div class="section-title">경리에게 제출</div>' +
+          '<div class="section-meta">' + (receipts === null ? '' : '영수증 ' + receipts + '장') + '</div>' +
+        '</div>' +
+        '<div class="exp-btns">' +
+          '<button class="exp-btn zip" data-act="exportZip" data-key="' + esc(target) + '">' +
+            '<span class="exp-ico">🗂️</span>' +
+            '<span class="exp-text">' +
+              '<span class="exp-label">영수증만 ZIP 내보내기</span>' +
+              '<span class="exp-sub">사진·파일 원본 그대로 한 파일로</span>' +
+            '</span>' +
+          '</button>' +
+          '<button class="exp-btn pdf" data-act="exportPdf" data-key="' + esc(target) + '">' +
+            '<span class="exp-ico">📄</span>' +
+            '<span class="exp-text">' +
+              '<span class="exp-label">사용내역 PDF 저장</span>' +
+              '<span class="exp-sub">내역표만 · 영수증 함께</span>' +
+            '</span>' +
+          '</button>' +
+        '</div>' +
+        '<p class="exp-hint">금요일엔 이 두 개만 뽑아 보내면 됩니다</p>' +
+      '</section>';
+  }
+
+  function exportTailHtml(key) {
+    var target = key || state.week.key;
+    return '' +
+      '<div class="export-tail">' +
+        '<button class="tail-btn" data-act="exportZip" data-key="' + esc(target) + '">🗂️ 영수증 ZIP</button>' +
+        '<button class="tail-btn" data-act="exportPdf" data-key="' + esc(target) + '">📄 사용내역 PDF</button>' +
+      '</div>';
+  }
+
+  // ------------------------------------------------------------ 영수증 줄
+
+  function receiptThumbHtml(e, r) {
+    var label = receiptLabel(r);
+    if (r.kind === 'pdf') {
+      return '<button class="rchip" data-act="viewReceipt" data-id="' + esc(e.id) + '" data-file="' + esc(r.file) +
+        '" data-kind="pdf" data-name="' + esc(label) + '" title="' + esc(label) + '">' +
+        '<span class="rchip-ico">📄</span><span class="rchip-name">' + esc(label) + '</span>' +
+        '</button>';
+    }
+    var src = r.thumb || r.url || '';
+    return '<button class="rthumb" data-act="viewReceipt" data-id="' + esc(e.id) + '" data-file="' + esc(r.file) +
+      '" data-kind="image" data-name="' + esc(label) + '" aria-label="영수증 크게 보기">' +
+      (src
+        ? '<img src="' + esc(src) + '" data-file="' + esc(r.file) + '" data-thumb="1" alt="">'
+        : '<span class="rthumb-empty">🧾</span>') +
+      '</button>';
+  }
+
+  function receiptsStripHtml(e) {
+    var list = e.receipts || [];
+    var items = list.map(function (r) { return receiptThumbHtml(e, r); }).join('');
+    return '' +
+      '<div class="receipt-strip">' +
+        (items ? '<div class="rstrip-items">' + items + '</div>' : '') +
+        '<button class="receipt-add" data-act="addReceipt" data-id="' + esc(e.id) + '">' +
+          (list.length ? '+ 영수증 추가' : '+ 영수증(스캔/파일)') +
+        '</button>' +
+      '</div>';
   }
 
   // ------------------------------------------------------------ 요일 카드
@@ -847,14 +1043,18 @@
     var meta = [];
     if (e.time) meta.push(e.time);
     if (e.weekend) meta.push(e.mmdd + '(' + e.weekday + ') 결제');
+    var badge = (e.receipts && e.receipts.length) ? '<span class="entry-shot">🧾 ' + e.receipts.length + '</span>' : '';
     return '' +
-      '<button class="entry" data-act="edit" data-id="' + esc(e.id) + '">' +
-        '<span class="entry-main">' +
-          '<span class="entry-place">' + (e.place ? esc(e.place) : '사용처 미입력') + '</span>' +
-          '<span class="entry-meta">' + esc(meta.join(' · ')) + '</span>' +
-        '</span>' +
-        '<span class="entry-amount">' + won(e.amount) + '</span>' +
-      '</button>';
+      '<div class="entry-block">' +
+        '<button class="entry" data-act="edit" data-id="' + esc(e.id) + '">' +
+          '<span class="entry-main">' +
+            '<span class="entry-place">' + (e.place ? esc(e.place) : '사용처 미입력') + badge + '</span>' +
+            '<span class="entry-meta">' + esc(meta.join(' · ')) + '</span>' +
+          '</span>' +
+          '<span class="entry-amount">' + won(e.amount) + '</span>' +
+        '</button>' +
+        receiptsStripHtml(e) +
+      '</div>';
   }
 
   function dayHtml(d) {
@@ -885,7 +1085,54 @@
         '<div class="section-title">월~금 사용 내역</div>' +
         '<div class="section-meta">' + count + '건 · ' + won(w.spent) + '</div>' +
       '</div>' +
-      (w.days || []).map(dayHtml).join('');
+      (w.days || []).map(dayHtml).join('') +
+      exportTailHtml(w.key);
+  }
+
+  // ------------------------------------------------------------ 지난 내역
+
+  function historyHtml() {
+    var list = state.history || [];
+    var head = '' +
+      '<div class="section-head">' +
+        '<div class="section-title">지난 내역</div>' +
+        '<div class="section-meta">' + (list.length ? list.length + '주' : '') + '</div>' +
+      '</div>';
+
+    if (!list.length) {
+      return head +
+        '<section class="card empty-history">' +
+          '<div class="eh-title">아직 지난 내역이 없습니다</div>' +
+          '<div class="eh-desc">주가 바뀌어도 내역은 사라지지 않고 여기에 쌓입니다. 초기화하지 않아도 됩니다.</div>' +
+        '</section>';
+    }
+
+    var cards = list.map(function (h) {
+      var over = h.remain < 0;
+      return '' +
+        '<section class="card hist">' +
+          '<button class="hist-main" data-act="openWeek" data-key="' + esc(h.key) + '">' +
+            '<div class="hist-top">' +
+              '<span class="hist-range">' + esc(h.range) + '</span>' +
+              '<span class="week-badge ' + (h.badge === '이번 주' ? '' : 'other') + '">' + esc(h.badge) + '</span>' +
+              (h.closed ? '<span class="week-badge saved">보관</span>' : '') +
+            '</div>' +
+            '<div class="hist-nums">' +
+              '<span class="hist-spent">' + won(h.spent) + '</span>' +
+              '<span class="hist-remain ' + (over ? 'over' : '') + '">' +
+                (over ? '초과 ' + won(-h.remain) : '잔액 ' + won(h.remain)) + '</span>' +
+            '</div>' +
+            '<div class="hist-meta">' + h.count + '건 · 영수증 ' + h.receiptCount + '장 · 예산 ' + won(h.budget) + '</div>' +
+          '</button>' +
+          '<div class="hist-btns">' +
+            '<button class="tail-btn" data-act="exportZip" data-key="' + esc(h.key) + '">🗂️ 영수증 ZIP</button>' +
+            '<button class="tail-btn" data-act="exportPdf" data-key="' + esc(h.key) + '">📄 사용내역 PDF</button>' +
+            '<button class="tail-btn open" data-act="openWeek" data-key="' + esc(h.key) + '">열기</button>' +
+          '</div>' +
+        '</section>';
+    }).join('');
+
+    return head + cards;
   }
 
   function modeNoteHtml() {
@@ -895,10 +1142,28 @@
       '기기 저장 모드 — 앱 연결이 없어 이 브라우저에만 기록합니다' + esc(detail) + '</div>';
   }
 
+  function syncTabs() {
+    var tabWeek = document.getElementById('tabWeek');
+    var tabHist = document.getElementById('tabHistory');
+    var count = document.getElementById('histCount');
+    if (!tabWeek || !tabHist) return;
+    tabWeek.classList.toggle('active', view === 'week');
+    tabHist.classList.toggle('active', view === 'history');
+    document.body.classList.toggle('history-view', view === 'history');
+    var n = (state && state.history) ? state.history.length : 0;
+    if (count) {
+      count.textContent = n ? String(n) : '';
+      count.hidden = !n;
+    }
+  }
+
   function render() {
     if (!state) return;
     var y = window.scrollY;
-    appEl.innerHTML = modeNoteHtml() + summaryHtml() + daysHtml();
+    appEl.innerHTML = modeNoteHtml() + (view === 'history'
+      ? historyHtml()
+      : summaryHtml() + exportCardHtml(state.week.key) + daysHtml());
+    syncTabs();
     window.scrollTo(0, y);
   }
 
@@ -955,20 +1220,11 @@
 
   function parsedSheet(r, text) {
     var disabled = r.cancelled || r.amount <= 0;
-    var header;
-    if (r.cancelled) {
-      header = '<div class="warn">취소 문자입니다. 등록하지 않습니다.</div>';
-    } else if (!r.ok && r.amount > 0) {
-      header = '';
-    } else {
-      header = '';
-    }
-
     var warn = r.warning ?
       '<div class="warn' + (r.cancelled ? ' bad' : '') + '">' + esc(r.warning) + '</div>' : '';
+    var cancelledWarn = r.cancelled ? '<div class="warn bad">취소 문자입니다. 등록하지 않습니다.</div>' : '';
     var weekendWarn = (r.weekend && !r.cancelled) ?
       '<div class="warn">주말 결제라 그 주 금요일 칸에 함께 표시됩니다.</div>' : '';
-
     var dateVal = r.date || '';
 
     openSheet('' +
@@ -981,7 +1237,7 @@
         '</div>' +
         '<div class="result-place">' + (r.place ? esc(r.place) : '사용처를 직접 입력해 주세요') + '</div>' +
       '</div>' +
-      header + warn + weekendWarn +
+      cancelledWarn + warn + weekendWarn +
       '<div class="field"><div class="field-label">사용처</div>' +
         '<input id="pPlace" class="input" value="' + esc(r.place) + '" placeholder="예: 뚱이한우국밥"></div>' +
       '<div class="field-2">' +
@@ -1013,11 +1269,12 @@
     var date = document.getElementById('pDate').value;
     if (!date) { toast('날짜를 골라 주세요'); return; }
     if (!amount) { toast('금액을 입력해 주세요'); return; }
-    var view = call('addEntry', [date, place, amount, btn.getAttribute('data-time') || '']);
-    if (view) {
-      applyState(view);
+    var view2 = call('addEntry', [date, place, amount, btn.getAttribute('data-time') || '']);
+    if (view2) {
+      view = 'week';
+      applyState(view2);
       closeSheet();
-      toast('등록 완료 · 남은 잔액 ' + won(view.week.remain));
+      toast('등록 완료 · 남은 잔액 ' + won(view2.week.remain));
     } else {
       toast('등록하지 못했습니다');
     }
@@ -1034,7 +1291,7 @@
 
   function manualSheet() {
     if (!state) { toast('잠시 후 다시 눌러 주세요'); return; }
-    // 하단 '직접 입력' — 오늘이 이번 주 평일이면 오늘, 아니면 그 주 월요일
+    // 하단 '직접 입력' — 오늘이 이 주 평일이면 오늘, 아니면 그 주 월요일
     entrySheet(null, todayInShownWeek() || state.week.monday, '직접 입력');
   }
 
@@ -1062,6 +1319,9 @@
           '<input id="fDate" class="input" type="date" value="' + esc(date) + '"' +
           (minDate ? ' min="' + minDate + '" max="' + maxDate + '"' : '') + '></div>' +
       '</div>' +
+      (editing
+        ? '<div class="sheet-section-title">영수증</div>' + receiptsStripHtml(entry)
+        : '') +
       '<div class="sheet-btns">' +
         '<button class="solid-btn" data-act="saveEntry"' +
           (editing ? ' data-id="' + esc(entry.id) + '" data-time="' + esc(entry.time || '') + '"' : '') + '>' +
@@ -1084,30 +1344,198 @@
     if (!amount) { toast('금액을 입력해 주세요'); return; }
     var id = btn.getAttribute('data-id');
     var time = btn.getAttribute('data-time') || '';
-    var view = id
+    var view2 = id
       ? call('updateEntry', [id, date, place, amount, time])
       : call('addEntry', [date, place, amount, time]);
-    if (view) {
-      applyState(view);
+    if (view2) {
+      view = 'week';
+      applyState(view2);
       closeSheet();
-      toast(id ? '수정했습니다' : '추가했습니다 · 남은 잔액 ' + won(view.week.remain));
+      toast(id ? '수정했습니다' : '추가했습니다 · 남은 잔액 ' + won(view2.week.remain));
     } else {
       toast('저장하지 못했습니다');
     }
   }
 
-  function askDelete(id, onConfirm) {
+  function askDelete(id) {
     openSheet('' +
       '<div class="sheet-grip"></div>' +
       '<div class="sheet-title">내역을 지울까요?</div>' +
-      '<div class="sheet-desc">지운 내역은 되돌릴 수 없습니다.</div>' +
+      '<div class="sheet-desc">붙여 둔 영수증도 함께 지워집니다. 되돌릴 수 없습니다.</div>' +
       '<div class="sheet-btns">' +
         '<button class="solid-btn" data-act="doDelete" data-id="' + esc(id) + '" style="background:linear-gradient(135deg,#F04438,#D92D20)">삭제</button>' +
         '<button class="ghost-btn" data-act="closeSheet">취소</button>' +
       '</div>');
   }
 
-  // ------------------------------------------------------------ 예산
+  // ------------------------------------------------------------ 영수증
+
+  function receiptSourceSheet(entryId) {
+    openSheet('' +
+      '<div class="sheet-grip"></div>' +
+      '<div class="sheet-title">영수증 넣기</div>' +
+      '<div class="sheet-desc">찍은 사진과 고른 파일은 <b>원본 그대로</b> 보관됩니다.</div>' +
+      '<div class="source-btns">' +
+        '<button class="source-btn" data-act="scanReceipt" data-id="' + esc(entryId) + '">' +
+          '<span class="source-ico">📷</span>' +
+          '<span class="source-text"><b>영수증 스캔</b><span>카메라로 바로 찍기</span></span>' +
+        '</button>' +
+        '<button class="source-btn" data-act="pickReceipt" data-id="' + esc(entryId) + '">' +
+          '<span class="source-ico">📁</span>' +
+          '<span class="source-text"><b>사진·파일 선택</b><span>갤러리 사진, PDF 영수증</span></span>' +
+        '</button>' +
+      '</div>' +
+      '<div class="sheet-btns"><button class="ghost-btn" data-act="closeSheet">취소</button></div>');
+  }
+
+  function scanReceipt(entryId) {
+    if (MODE !== 'bridge') { toast('앱에서만 카메라로 찍을 수 있습니다'); return; }
+    closeSheet();
+    try {
+      callBridge('captureReceipt', [entryId]);
+      toast('카메라를 여는 중…');
+    } catch (e) {
+      toast('카메라를 열지 못했습니다');
+    }
+  }
+
+  function pickReceipt(entryId) {
+    if (MODE !== 'bridge') { toast('앱에서만 사진·파일을 고를 수 있습니다'); return; }
+    closeSheet();
+    try {
+      callBridge('pickReceipts', [entryId]);
+      toast('사진·파일을 고르는 중…');
+    } catch (e) {
+      toast('파일을 열지 못했습니다');
+    }
+  }
+
+  function viewReceipt(el) {
+    var file = el.getAttribute('data-file');
+    var kind = el.getAttribute('data-kind');
+    var name = el.getAttribute('data-name') || '영수증';
+    var entryId = el.getAttribute('data-id');
+    var entry = findEntry(entryId);
+    var receipt = null;
+    if (entry && entry.receipts) {
+      for (var i = 0; i < entry.receipts.length; i++) if (entry.receipts[i].file === file) receipt = entry.receipts[i];
+    }
+
+    if (kind === 'pdf') {
+      openSheet('' +
+        '<div class="sheet-grip"></div>' +
+        '<div class="sheet-title">PDF 영수증</div>' +
+        '<div class="pdf-card"><span class="pdf-ico">📄</span><span class="pdf-name">' + esc(receiptLabel(receipt || { file: file, name: name, kind: 'pdf' })) + '</span></div>' +
+        '<div class="sheet-btns">' +
+          '<button class="solid-btn" data-act="openReceiptPdf" data-file="' + esc(file) + '">PDF 열기</button>' +
+          '<button class="ghost-btn danger" data-act="askDeleteReceipt" data-id="' + esc(entryId) + '" data-file="' + esc(file) + '">삭제</button>' +
+          '<button class="ghost-btn" data-act="closeSheet">닫기</button>' +
+        '</div>');
+      return;
+    }
+
+    var url = (receipt && (receipt.url || receipt.thumb)) || '';
+    openSheet('' +
+      '<div class="sheet-grip"></div>' +
+      '<div class="sheet-title">영수증</div>' +
+      (url
+        ? '<div class="viewer"><img class="viewer-img" src="' + esc(url) + '" data-file="' + esc(file) + '" data-thumb="0" alt="영수증"></div>'
+        : '<div class="warn">사진을 불러오지 못했습니다.</div>') +
+      '<div class="viewer-caption">' + esc(name) + '</div>' +
+      '<div class="sheet-btns">' +
+        '<button class="ghost-btn danger" data-act="askDeleteReceipt" data-id="' + esc(entryId) + '" data-file="' + esc(file) + '">삭제</button>' +
+        '<button class="ghost-btn" data-act="closeSheet">닫기</button>' +
+      '</div>');
+  }
+
+  function askDeleteReceipt(entryId, file) {
+    openSheet('' +
+      '<div class="sheet-grip"></div>' +
+      '<div class="sheet-title">영수증을 지울까요?</div>' +
+      '<div class="sheet-desc">보관한 파일이 지워집니다. 되돌릴 수 없습니다.</div>' +
+      '<div class="sheet-btns">' +
+        '<button class="solid-btn" data-act="doDeleteReceipt" data-id="' + esc(entryId) + '" data-file="' + esc(file) + '" style="background:linear-gradient(135deg,#F04438,#D92D20)">삭제</button>' +
+        '<button class="ghost-btn" data-act="closeSheet">취소</button>' +
+      '</div>');
+  }
+
+  // ------------------------------------------------------------ 내보내기 흐름
+
+  function exportZip(key) {
+    var target = key || state.week.key;
+    var r = call('createReceiptZip', [target]);
+    if (!r) { toast('앱에서만 내보낼 수 있습니다'); return; }
+    if (!r.ok) { toast(r.message || '영수증을 내보내지 못했습니다'); return; }
+    openSheet('' +
+      '<div class="sheet-grip"></div>' +
+      '<div class="sheet-title">영수증 ZIP 이 만들어졌습니다</div>' +
+      '<div class="result-card">' +
+        '<div class="result-top"><span class="result-amount">' + r.count + '장</span>' +
+          '<span class="pill good">' + esc(r.sizeLabel) + '</span></div>' +
+        '<div class="result-place">' + esc(r.name) + '</div>' +
+      '</div>' +
+      '<div class="sheet-desc">' + esc(state.week.relation === 'current' && target === state.week.key ? state.week.range : '') + '</div>' +
+      '<div class="sheet-btns">' +
+        '<button class="solid-btn" data-act="saveExport" data-name="' + esc(r.name) + '" data-kind="zip">폰에 저장</button>' +
+        '<button class="ghost-btn" data-act="shareExport" data-name="' + esc(r.name) + '" data-kind="zip">공유</button>' +
+        '<button class="ghost-btn" data-act="closeSheet">닫기</button>' +
+      '</div>');
+  }
+
+  function exportPdfSheet(key) {
+    var target = key || state.week.key;
+    openSheet('' +
+      '<div class="sheet-grip"></div>' +
+      '<div class="sheet-title">사용내역 PDF</div>' +
+      '<div class="sheet-desc">회사 제출용 A4 정산표입니다. 영수증 사진을 함께 넣을 수 있습니다.</div>' +
+      '<div class="opt-list">' +
+        '<button class="opt" data-act="pickPdfMode" data-include="0">' +
+          '<span class="opt-mark"></span>' +
+          '<span class="opt-text"><b>내역표만</b><span>월~금 사용내역·예산·잔액 정산표</span></span>' +
+        '</button>' +
+        '<button class="opt" data-act="pickPdfMode" data-include="1">' +
+          '<span class="opt-mark"></span>' +
+          '<span class="opt-text"><b>영수증 함께</b><span>정산표 + 영수증 사진 모음</span></span>' +
+        '</button>' +
+      '</div>' +
+      '<div class="sheet-btns">' +
+        '<button class="solid-btn" data-act="makePdf" data-key="' + esc(target) + '">PDF 만들기</button>' +
+        '<button class="ghost-btn" data-act="closeSheet">취소</button>' +
+      '</div>');
+    syncPdfOptions();
+  }
+
+  function syncPdfOptions() {
+    var opts = sheetRoot.querySelectorAll('.opt');
+    for (var i = 0; i < opts.length; i++) {
+      var include = opts[i].getAttribute('data-include') === '1';
+      opts[i].classList.toggle('on', include === pdfInclude);
+    }
+  }
+
+  function makePdf(btn) {
+    var target = btn.getAttribute('data-key');
+    var r = call('createWeekPdf', [target, pdfInclude]);
+    if (!r) { toast('앱에서만 만들 수 있습니다'); return; }
+    if (!r.ok) { toast(r.message || 'PDF 를 만들지 못했습니다'); return; }
+    openSheet('' +
+      '<div class="sheet-grip"></div>' +
+      '<div class="sheet-title">사용내역 PDF 가 만들어졌습니다</div>' +
+      '<div class="result-card">' +
+        '<div class="result-top"><span class="result-amount">' + r.pages + '쪽</span>' +
+          '<span class="pill good">' + esc(r.sizeLabel) + '</span></div>' +
+        '<div class="result-place">' + esc(r.name) + '</div>' +
+        '<div class="result-meta">' + (r.includeReceipts ? '영수증 포함 · ' : '내역표만 · ') +
+          '내역 ' + r.entries + '건' + (r.includeReceipts ? ' · 사진 ' + r.receipts + '장' : '') + '</div>' +
+      '</div>' +
+      '<div class="sheet-btns">' +
+        '<button class="solid-btn" data-act="saveExport" data-name="' + esc(r.name) + '" data-kind="pdf">폰에 저장</button>' +
+        '<button class="ghost-btn" data-act="shareExport" data-name="' + esc(r.name) + '" data-kind="pdf">공유</button>' +
+        '<button class="ghost-btn" data-act="closeSheet">닫기</button>' +
+      '</div>');
+  }
+
+  // ------------------------------------------------------------ 예산·보관·초기화
 
   function budgetSheet() {
     var w = state.week;
@@ -1135,9 +1563,9 @@
     var input = document.getElementById('fBudget');
     var amount = Number(digits(input ? input.value : ''));
     if (!amount) { toast('예산을 입력해 주세요'); return; }
-    var view = call('setBudget', [amount]);
-    if (view) {
-      applyState(view);
+    var view2 = call('setBudget', [amount]);
+    if (view2) {
+      applyState(view2);
       closeSheet();
       toast('주간 예산을 ' + won(amount) + '으로 바꿨습니다');
     } else {
@@ -1145,15 +1573,28 @@
     }
   }
 
+  function confirmNewWeek() {
+    var w = state.week;
+    openSheet('' +
+      '<div class="sheet-grip"></div>' +
+      '<div class="sheet-title">새 주를 시작할까요?</div>' +
+      '<div class="sheet-desc">이번 주(' + esc(w.range) + ') 내역은 <b>보관</b>되어 지난 내역에서 그대로 볼 수 있습니다. 다음 주가 기본 예산으로 시작합니다.</div>' +
+      '<div class="sheet-btns">' +
+        '<button class="solid-btn" data-act="doNewWeek">새 주 시작</button>' +
+        '<button class="ghost-btn" data-act="closeSheet">취소</button>' +
+      '</div>');
+  }
+
   function confirmReset() {
     var w = state.week;
     var count = (w.days || []).reduce(function (n, d) { return n + (d.entries || []).length; }, 0);
     openSheet('' +
       '<div class="sheet-grip"></div>' +
-      '<div class="sheet-title">' + esc(w.range) + ' 주를 초기화할까요?</div>' +
-      '<div class="sheet-desc">내역 ' + count + '건과 바꾼 예산이 지워지고 기본 예산 120,000원으로 돌아갑니다. 되돌릴 수 없습니다.</div>' +
+      '<div class="sheet-title">' + esc(w.range) + ' 주 내용을 비울까요?</div>' +
+      '<div class="sheet-desc">내역 ' + count + '건과 붙인 영수증 ' + (w.receiptCount || 0) +
+        '장이 지워지고, 예산이 기본값으로 돌아갑니다. 되돌릴 수 없습니다. (지난 내역은 그대로 남습니다)</div>' +
       '<div class="sheet-btns">' +
-        '<button class="solid-btn" data-act="doReset" style="background:linear-gradient(135deg,#F04438,#D92D20)">초기화</button>' +
+        '<button class="solid-btn" data-act="doReset" style="background:linear-gradient(135deg,#F04438,#D92D20)">비우기</button>' +
         '<button class="ghost-btn" data-act="closeSheet">취소</button>' +
       '</div>');
   }
@@ -1169,14 +1610,40 @@
     var act = el.getAttribute('data-act');
 
     switch (act) {
-      case 'prev': applyState(call('shiftWeek', [-1])); break;
-      case 'next': applyState(call('shiftWeek', [1])); break;
-      case 'today': applyState(call('goToday', [])); break;
+      case 'tabWeek': view = 'week'; render(); window.scrollTo(0, 0); break;
+      case 'tabHistory': view = 'history'; render(); window.scrollTo(0, 0); break;
+      case 'prev': view = 'week'; applyState(call('shiftWeek', [-1])); break;
+      case 'next': view = 'week'; applyState(call('shiftWeek', [1])); break;
+      case 'today': view = 'week'; applyState(call('goToday', [])); break;
+      case 'openWeek': {
+        var key = el.getAttribute('data-key');
+        var st = call('selectWeek', [key]);
+        view = 'week';
+        if (st) applyState(st);
+        window.scrollTo(0, 0);
+        break;
+      }
       case 'budget': budgetSheet(); break;
       case 'reset': confirmReset(); break;
+      case 'saveWeek': {
+        var saved = call('saveWeek', []);
+        if (saved) { applyState(saved); toast('이번 주를 보관했습니다 · 지난 내역에서 볼 수 있습니다'); }
+        break;
+      }
+      case 'reopen': {
+        var reopened = call('reopenWeek', []);
+        if (reopened) { applyState(reopened); toast('보관을 풀었습니다'); }
+        break;
+      }
+      case 'newWeek': confirmNewWeek(); break;
+      case 'doNewWeek': {
+        var next = call('startNewWeek', []);
+        if (next) { applyState(next); closeSheet(); toast('새 주를 시작했습니다'); window.scrollTo(0, 0); }
+        break;
+      }
       case 'doReset':
         var afterReset = call('resetWeek', []);
-        if (afterReset) { applyState(afterReset); closeSheet(); toast('초기화했습니다'); }
+        if (afterReset) { applyState(afterReset); closeSheet(); toast('이번 주 내용을 비웠습니다'); }
         break;
       case 'add': entrySheet(null, el.getAttribute('data-date')); break;
       case 'edit': entrySheet(findEntry(el.getAttribute('data-id')), null); break;
@@ -1185,6 +1652,40 @@
       case 'doDelete':
         var afterDelete = call('deleteEntry', [el.getAttribute('data-id')]);
         if (afterDelete) { applyState(afterDelete); closeSheet(); toast('삭제했습니다'); }
+        break;
+      case 'addReceipt': receiptSourceSheet(el.getAttribute('data-id')); break;
+      case 'scanReceipt': scanReceipt(el.getAttribute('data-id')); break;
+      case 'pickReceipt': pickReceipt(el.getAttribute('data-id')); break;
+      case 'viewReceipt': viewReceipt(el); break;
+      case 'askDeleteReceipt':
+        askDeleteReceipt(el.getAttribute('data-id'), el.getAttribute('data-file'));
+        break;
+      case 'doDeleteReceipt':
+        var afterReceiptDelete = call('removeReceipt', [el.getAttribute('data-id'), el.getAttribute('data-file')]);
+        if (afterReceiptDelete) { applyState(afterReceiptDelete); closeSheet(); toast('영수증을 지웠습니다'); }
+        break;
+      case 'openReceiptPdf':
+        if (MODE !== 'bridge') { toast('앱에서만 PDF 를 열 수 있습니다'); break; }
+        try { callBridge('openReceiptPdf', [el.getAttribute('data-file')]); } catch (e) { toast('PDF 를 열지 못했습니다'); }
+        break;
+      case 'exportZip': exportZip(el.getAttribute('data-key')); break;
+      case 'exportPdf': exportPdfSheet(el.getAttribute('data-key')); break;
+      case 'pickPdfMode':
+        pdfInclude = el.getAttribute('data-include') === '1';
+        syncPdfOptions();
+        break;
+      case 'makePdf': makePdf(el); break;
+      case 'saveExport':
+        try {
+          callBridge('saveExport', [el.getAttribute('data-name'), el.getAttribute('data-kind')]);
+          closeSheet();
+        } catch (e) { toast('저장할 곳을 열지 못했습니다'); }
+        break;
+      case 'shareExport':
+        try {
+          callBridge('shareExport', [el.getAttribute('data-name'), el.getAttribute('data-kind')]);
+          closeSheet();
+        } catch (e) { toast('공유할 앱을 열지 못했습니다'); }
         break;
       case 'paste':
         if (window.CardBridge && window.CardBridge.requestClipboard) {
@@ -1214,10 +1715,24 @@
     }
   });
 
+  // 사진이 file:// 주소를 못 읽는 기기에서는 다리에서 data URL 로 받아 다시 그린다
+  document.addEventListener('error', function (ev) {
+    var img = ev.target;
+    if (!img || img.tagName !== 'IMG' || img.dataset.fb) return;
+    var file = img.getAttribute('data-file');
+    if (!file || MODE !== 'bridge') return;
+    img.dataset.fb = '1';
+    try {
+      var data = callBridge('imageData', [file, img.getAttribute('data-thumb') === '1']);
+      if (data) img.src = data;
+    } catch (e) { /* 그대로 둔다 */ }
+  }, true);
+
   // ------------------------------------------------------------ 안드로이드에서 부르는 창구
 
   window.CorpCardApp = {
     onSharedText: function (text) {
+      view = 'week';
       smsSheet(text || '');
       if (text && text.trim()) analyzeSms();
     },
@@ -1231,8 +1746,17 @@
         analyzeSms();
       }
     },
+    onState: function (next) {
+      if (!next) return;
+      view = 'week';
+      applyState(next);
+    },
+    onPickerMessage: function (message) {
+      if (message) toast(message);
+    },
     handleBack: function () {
       if (sheetRoot.firstChild) { closeSheet(); return true; }
+      if (view !== 'week') { view = 'week'; render(); return true; }
       return false;
     }
   };
@@ -1246,8 +1770,8 @@
 
     // 1) 안드로이드 다리
     try {
-      var view = callBridge('appReady', []);
-      if (view && view.week) { MODE = 'bridge'; applyState(view); return; }
+      var view2 = callBridge('appReady', []);
+      if (view2 && view2.week) { MODE = 'bridge'; applyState(view2); return; }
     } catch (e) {
       bridgeError = String((e && e.message) || e);
       console.error('appReady 실패 — 기기 저장 모드로 시작합니다', e);

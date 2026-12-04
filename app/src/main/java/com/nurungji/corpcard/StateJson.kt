@@ -4,6 +4,12 @@ import java.time.LocalDate
 import java.time.format.DateTimeFormatter
 import java.time.temporal.ChronoUnit
 
+/** 영수증 파일의 화면 주소(file:// …). 안드로이드 밖(테스트)에서는 빈 문자열. */
+class MediaUrls(
+    val file: (String) -> String = { "" },
+    val thumb: (String) -> String = { "" }
+)
+
 /**
  * 웹 화면(assets/www)이 그대로 읽는 JSON을 만든다.
  * 안드로이드 클래스에 기대지 않으므로 JVM 단위 테스트에서도 같은 JSON을 검증/생성할 수 있다.
@@ -34,7 +40,12 @@ object StateJson {
         else -> if (diffWeeks < 0) "${-diffWeeks}주 전" else "${diffWeeks}주 후"
     }
 
-    fun state(book: BudgetBook, selectedWeek: String, today: LocalDate): String {
+    fun state(
+        book: BudgetBook,
+        selectedWeek: String,
+        today: LocalDate,
+        media: MediaUrls = MediaUrls()
+    ): String {
         val s = book.summary(selectedWeek, today)
         val todayMonday = book.mondayOf(today)
         val diff = ChronoUnit.WEEKS.between(todayMonday, s.monday)
@@ -67,6 +78,10 @@ object StateJson {
         sb.append("\"todayRemain\":").append(s.todayRemain).append(',')
         sb.append("\"overspent\":").append(s.overspent).append(',')
         sb.append("\"budgetIsCustom\":").append(s.budgetIsCustom).append(',')
+        sb.append("\"closed\":").append(s.closed).append(',')
+        sb.append("\"savedAt\":").append(quote(s.savedAt)).append(',')
+        sb.append("\"entryCount\":").append(s.entryCount).append(',')
+        sb.append("\"receiptCount\":").append(s.receiptCount).append(',')
 
         sb.append("\"days\":[")
         s.days.forEachIndexed { i, d ->
@@ -78,6 +93,7 @@ object StateJson {
             sb.append("\"weekday\":").append(quote(CardSmsParser.weekdayKo(d.date))).append(',')
             sb.append("\"isToday\":").append(d.isToday).append(',')
             sb.append("\"spent\":").append(d.spent).append(',')
+            sb.append("\"receiptCount\":").append(d.entries.sumOf { it.receipts.size }).append(',')
             sb.append("\"entries\":[")
             d.entries.forEachIndexed { j, e ->
                 if (j > 0) sb.append(',')
@@ -89,7 +105,20 @@ object StateJson {
                 sb.append("\"time\":").append(quote(e.time)).append(',')
                 sb.append("\"mmdd\":").append(quote(e.date.format(MM_DD))).append(',')
                 sb.append("\"weekend\":").append(e.date.dayOfWeek.value >= 6).append(',')
-                sb.append("\"weekday\":").append(quote(CardSmsParser.weekdayKo(e.date)))
+                sb.append("\"weekday\":").append(quote(CardSmsParser.weekdayKo(e.date))).append(',')
+                sb.append("\"receipts\":[")
+                e.receipts.forEachIndexed { k, r ->
+                    if (k > 0) sb.append(',')
+                    sb.append('{')
+                    sb.append("\"file\":").append(quote(r.file)).append(',')
+                    sb.append("\"name\":").append(quote(r.name)).append(',')
+                    sb.append("\"kind\":").append(quote(r.kind)).append(',')
+                    sb.append("\"url\":").append(quote(media.file(r.file))).append(',')
+                    sb.append("\"thumb\":").append(quote(media.thumb(r.file))).append(',')
+                    sb.append("\"label\":").append(quote(receiptLabel(r)))
+                    sb.append('}')
+                }
+                sb.append(']')
                 sb.append('}')
             }
             sb.append("]}")
@@ -103,8 +132,38 @@ object StateJson {
         }
         sb.append("]")
         sb.append('}')  // week
+
+        // 지난 내역
+        sb.append(",\"history\":[")
+        book.history(today).forEachIndexed { i, h ->
+            if (i > 0) sb.append(',')
+            val hDiff = ChronoUnit.WEEKS.between(todayMonday, h.monday)
+            sb.append('{')
+            sb.append("\"key\":").append(quote(h.key)).append(',')
+            sb.append("\"monday\":").append(quote(h.monday.toString())).append(',')
+            sb.append("\"friday\":").append(quote(h.friday.toString())).append(',')
+            sb.append("\"range\":").append(quote(rangeLabel(h.monday, h.friday))).append(',')
+            sb.append("\"yearLabel\":").append(quote("${h.monday.year}년")).append(',')
+            sb.append("\"badge\":").append(quote(badgeFor(hDiff))).append(',')
+            sb.append("\"budget\":").append(h.budget).append(',')
+            sb.append("\"spent\":").append(h.spent).append(',')
+            sb.append("\"remain\":").append(h.remain).append(',')
+            sb.append("\"count\":").append(h.count).append(',')
+            sb.append("\"receiptCount\":").append(h.receiptCount).append(',')
+            sb.append("\"closed\":").append(h.closed).append(',')
+            sb.append("\"savedAt\":").append(quote(h.savedAt))
+            sb.append('}')
+        }
+        sb.append(']')
         sb.append('}')  // root
         return sb.toString()
+    }
+
+    /** 영수증 목록에 보여 줄 이름. */
+    fun receiptLabel(r: Receipt): String = when {
+        r.name.isNotBlank() -> r.name
+        r.isPdf -> "영수증.pdf"
+        else -> "영수증 사진"
     }
 
     fun parseResult(p: ParsedSms, today: LocalDate): String {
@@ -141,5 +200,5 @@ object StateJson {
 
 /** 화면에 표시할 앱 버전 (build.gradle.kts 의 versionName 과 맞춘다). */
 object BuildInfo {
-    const val VERSION_NAME = "1.0.1"
+    const val VERSION_NAME = "1.1.0"
 }

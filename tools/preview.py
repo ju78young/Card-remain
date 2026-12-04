@@ -27,7 +27,7 @@ def audit(page):
           const barTop = bar ? bar.getBoundingClientRect().top + window.scrollY : null;
 
           const texts = [];
-          document.querySelectorAll('.week-range,.remain-amount,.cell-value,.day-sub,.day-date,.entry-place,.entry-amount,.pill,.tl-title,.tl-sub,.brand-title,.brand-sub,.add-btn').forEach(el => {
+          document.querySelectorAll('.week-range,.remain-amount,.cell-value,.day-sub,.day-date,.entry-place,.entry-amount,.pill,.tl-title,.tl-sub,.brand-title,.brand-sub,.add-btn,.exp-label,.exp-sub,.hist-range,.hist-spent,.hist-meta,.tab').forEach(el => {
             if (el.closest('.bottom-bar')) return;
             const r = el.getBoundingClientRect();
             if (r.width > 0) texts.push({ t: (el.textContent||'').trim().slice(0, 22),
@@ -117,6 +117,26 @@ def main():
         page.click(".add-mini")
         page.wait_for_timeout(250)
         page.screenshot(path=str(ROOT / "preview_entry.png"))
+        page.close()
+        page, _ = open_state(browser, states["history"])
+        page.click("#tabHistory")
+        page.wait_for_timeout(250)
+        page.screenshot(path=str(ROOT / "preview_history.png"))
+        page.close()
+        page, _ = open_state(browser, states["main"])
+        page.click(".entry")
+        page.wait_for_timeout(250)
+        page.screenshot(path=str(ROOT / "preview_entry_edit.png"))
+        page.close()
+        page, _ = open_state(browser, states["main"])
+        page.click(".receipt-add")
+        page.wait_for_timeout(250)
+        page.screenshot(path=str(ROOT / "preview_receipt_source.png"))
+        page.close()
+        page, _ = open_state(browser, states["main"])
+        page.click("[data-act='exportPdf']")
+        page.wait_for_timeout(250)
+        page.screenshot(path=str(ROOT / "preview_pdf_options.png"))
         page.close()
         page, _ = open_state(browser, states["main"])
         page.click("#openEntry")

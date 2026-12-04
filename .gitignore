@@ -20,3 +20,9 @@ preview_parsed.json
 tmp_*.png
 assets_src/
 CorpCardCalc-*.apk
+
+# 검사 도구가 만드는 견본·미리보기 (docs/ 에 정리한 것만 저장소에 둔다)
+preview_*.png
+pdf_sample_*.json
+sample/
+shots/
